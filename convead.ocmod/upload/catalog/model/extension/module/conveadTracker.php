@@ -4,8 +4,10 @@
  * Класс для работы с сервисом convead.io
  */
 class ConveadTracker {
+  const CONVEAD_RELEASE = '2.3';
   public $version = '1.2.1';
 
+  public $httpStatus = 0;
   public $debug = false;
   public $charset = 'utf-8';
   public $timeout = 1;
@@ -45,7 +47,7 @@ class ConveadTracker {
    * @param type $url
    */
   public function __construct($api_key, $domain = false, $guest_uid = false, $visitor_uid = false, $visitor_info = false, $referrer = false, $url = false) {
-    $this->api_key = (string) $api_key;
+    $this->api_key = trim((string)$api_key);
 
     $domain = ($domain == false) ? $_SERVER['HTTP_HOST'] : $domain;
     
@@ -153,6 +155,7 @@ class ConveadTracker {
    * @return boolean
    */
   public function eventOrderUpdate($order_id, $state, $revenue = false, $order_array = false) {
+    if ((!is_int($order_id) && !is_string($order_id)) || !preg_match('/^[1-9][0-9]*$/D', (string)$order_id)) return false;
     $post = $this->getDefaultPost();
     $post["type"] = "order_update";
     $properties = array();
@@ -183,7 +186,8 @@ class ConveadTracker {
    * @param type $state - статус заказа
    * @return boolean
    */
-  public function eventOrder($order_id, $revenue = false, $order_array = false, $state = false) {
+  public function eventOrder($order_id, $revenue = false, $order_array = false, $state = false, array $stateMeta = array()) {
+    if ((!is_int($order_id) && !is_string($order_id)) || !preg_match('/^[1-9][0-9]*$/D', (string)$order_id)) return false;
     $post = $this->getDefaultPost();
     $post["type"] = "purchase";
     $properties = array();
@@ -194,6 +198,7 @@ class ConveadTracker {
     if (is_array($order_array)) $properties["items"] = $order_array;
 
     if ($state !== false) $properties["state"] = $state;
+    $properties += $stateMeta;
 
     $post["properties"] = $properties;
     unset($post["url"]);
@@ -273,8 +278,10 @@ class ConveadTracker {
     ]
    * @return boolean
    */
-  public function webHookOrderUpdate($order_id, $state, $revenue = false, $order_array = false) {
+  public function webHookOrderUpdate($order_id, $state, $revenue = false, $order_array = false, $requirePurchase = false, array $stateMeta = array()) {
+    if ((!is_int($order_id) && !is_string($order_id)) || !preg_match('/^[1-9][0-9]*$/D', (string)$order_id)) return false;
     $post = array();
+    if ($requirePurchase) $post['require_purchase'] = true;
 
     if ($this->guest_uid and $this->generated_uid === false) $post["guest_uid"] = $this->guest_uid;
     if ($this->visitor_uid) $post["visitor_uid"] = $this->visitor_uid;
@@ -282,6 +289,7 @@ class ConveadTracker {
 
     $post["order_id"] = (string) $order_id;
     $post["state"] = (string) $state;
+    $post += $stateMeta;
 
     if ($revenue !== false) $post["revenue"] = $revenue;
     if (is_array($order_array)) $post["items"] = $order_array;
@@ -303,7 +311,9 @@ class ConveadTracker {
       "X-Webhook-Topic: {$topic}",
       "X-App-Key: {$this->api_key}"
     );
-    return $this->send($this->getWebHookUrl(), $this->json_encode($post), $headers, "POST", true);
+    $json = $this->json_encode($post);
+    if ($json === false) return false;
+    return $this->send($this->getWebHookUrl(), $json, $headers, "POST", true);
   }
 
   private function sendEvent($post) {
@@ -311,6 +321,7 @@ class ConveadTracker {
       "Content-Type: application/x-www-form-urlencoded; charset=utf-8"
     );
     $post = $this->post_encode($post);
+    if ($post === false) return false;
     return $this->send($this->getUrl(), $post, $headers);
   }
 
@@ -319,6 +330,7 @@ class ConveadTracker {
     if (!empty($post['visitor_uid'])) $ret['visitor_uid'] = $post['visitor_uid'];
     if (!empty($post['guest_uid'])) $ret['guest_uid'] = $post['guest_uid'];
     $ret['data'] = $this->json_encode($post);
+    if ($ret['data'] === false) return false;
     return $this->build_http_query($ret);
   }
 
@@ -360,13 +372,14 @@ class ConveadTracker {
     $headers = array("Accept:application/json, text/javascript, */*; q=0.01");
     $headers = array_unique(array_merge($headers, $custom_headers));
 
+    if (!preg_match('/^[a-f0-9]{32}$/iD',$this->api_key)) return false;
     $curl = curl_init($url);
 
     curl_setopt($curl, CURLOPT_TIMEOUT, $this->timeout);
     curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, $this->connect_timeout);
     curl_setopt($curl, CURLOPT_FAILONERROR, true);
-    curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, false);
-    curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, false);
+    curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, true);
+    curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, 2);
 
     if ($customrequest) curl_setopt($curl, CURLOPT_CUSTOMREQUEST, $method);
     
@@ -381,48 +394,20 @@ class ConveadTracker {
 
     curl_setopt($curl, CURLOPT_HTTPHEADER, $headers);
 
-    curl_exec($curl);
+    $response = curl_exec($curl);
+    $this->httpStatus = (int)curl_getinfo($curl, CURLINFO_HTTP_CODE);
 
     $this->error = curl_error($curl);
 
     curl_close($curl);
 
-    $this->put_log($url, $method, $post, $custom_headers, $this->error);
+    if ($this->debug) error_log('Convead transport HTTP ' . (int)$this->httpStatus);
 
     if ($this->error) return $this->error;
-    else return true;
+    return $response !== false && $this->httpStatus >= 200 && $this->httpStatus < 300;
   }
 
   private function build_http_query($query) {
     return http_build_query($query);
   }
-
-  private function put_log($url, $method, $post, $headers, $response = true) {
-    if (!$this->debug) return true;
-
-    ob_start();
-    if (count($headers) > 0) {
-      echo "HEADER DATA: ";
-      print_r($headers);
-    }
-    $str_headers = ob_get_clean();
-
-    ob_start();
-    echo "POST DATA: ";
-    print_r($post);
-    $str_post = ob_get_clean();
-
-  ob_start();
-    if ($response !== true) {
-      echo "\nRESPONCE: ";
-      print_r($response);
-    }
-    $str_response = ob_get_clean();
-    
-    $date = date('Y.m.d H:i:s');
-    $row = "{$date}\n{$method} {$url}\n{$str_headers}{$str_post}{$str_response}\n";
-    $filename = dirname(__FILE__) . "/tracker_debug.log";
-    return file_put_contents($filename, $row, FILE_APPEND);
-  }
-
 }

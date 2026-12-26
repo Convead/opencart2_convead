@@ -5,28 +5,25 @@ class ControllerExtensionModuleConvead extends Controller {
 	private $error = array();
 	
 	public function install() {
-		if (strpos(VERSION,'2.0.0.0') === false) {
-			$this->load->model('extension/event');
-			$modelEvent = $this->model_extension_event;
-		}
-		else {
-			$this->load->model('tool/event');
-			$modelEvent = $this->model_tool_event;
-		}
-		
-		if (strpos(VERSION,'2.0.') === 0 || strpos(VERSION,'2.1.') === 0) {
-			$modelEvent->addEvent('convead', 'post.order.add', 'extension/module/convead/order_add');
-			$modelEvent->addEvent('convead', 'post.order.history.add', 'extension/module/convead/order_history_add');
-			$modelEvent->addEvent('convead', 'post.order.delete', 'extension/module/convead/order_delete');
-		}
-		else {
-			$modelEvent->addEvent('convead', 'catalog/model/checkout/order/addOrder/after' , 'extension/module/convead/order_add_2_2');
-			$modelEvent->addEvent('convead', 'catalog/model/checkout/order/editOrder/after' , 'extension/module/convead/order_update_2_2');
-			$modelEvent->addEvent('convead', 'catalog/model/checkout/order/addOrderHistory/after' , 'extension/module/convead/order_update_2_2');
-		}
+		$this->registerOrderEvents();
 		$this->addCustomField();
+        if ($this->config->get('convead_status') && $this->config->get('convead_app_key')) {
+            require_once DIR_SYSTEM . 'library/convead_orders.php';
+            $orders = new ConveadOrders($this->db,$this->config);
+            $orders->install();
+            $orders->syncCatalog(true);
+        }
 	}
-	
+
+	private function registerOrderEvents() {
+		$this->load->model('extension/event');
+		$events = $this->model_extension_event;
+		$events->deleteEvent('convead');
+		foreach (array('addOrder'=>'order_add', 'editOrder'=>'order_update', 'addOrderHistory'=>'order_update') as $method=>$handler) {
+			$events->addEvent('convead', 'catalog/model/checkout/order/' . $method . '/after', 'extension/module/convead/' . $handler . '_2_2');
+		}
+	}
+
 	public function customErrorHandler($errno, $errstr, $errfile, $errline) {
 		if (!(error_reporting() & $errno)) return;
 		
@@ -133,17 +130,57 @@ class ControllerExtensionModuleConvead extends Controller {
 		$this->deleteCustomField();
 	}
 	
+	private function checkFiles() {
+		$files = array(
+			DIR_CATALOG . 'controller/extension/module/convead.php',
+			DIR_CATALOG . 'model/extension/module/convead.php',
+			DIR_CATALOG . 'model/extension/module/conveadTracker.php',
+			DIR_SYSTEM . 'library/convead_orders.php'
+		);
+		foreach ($files as $file) {
+			// In the admin application modification() resolves paths under admin/.
+			$cache = DIR_MODIFICATION . 'catalog/' . substr($file, strlen(DIR_CATALOG));
+			$effective = (strpos($file, DIR_CATALOG) === 0 && is_file($cache)) ? $cache : $file;
+			if (!is_readable($effective) || strpos(file_get_contents($effective), "const CONVEAD_RELEASE = '2.3';") === false) {
+				$this->error['warning'] = $this->language->get('error_version') . ' ' . basename($file);
+				return;
+			}
+		}
+	}
+
 	public function index() {
 		$this->load->language('extension/module/convead');
 		
 		$this->load->model('setting/setting');
-		
+		$this->checkFiles();
 		if (($this->request->server['REQUEST_METHOD'] == 'POST') && $this->validate()) {
+			require_once DIR_SYSTEM . 'library/convead_orders.php';
+			$this->config->set('convead_app_key', $this->request->post['convead_app_key']);
+			// The module settings apply to all stores that inherit store zero.
+			$stores = $this->db->query("SELECT store_id FROM `" . DB_PREFIX . "store`")->rows;
+			$stores[] = array('store_id'=>0);
+			foreach ($stores as $store) {
+				$config = clone $this->config;
+				$config->set('config_store_id', $store['store_id']);
+				$orders = new ConveadOrders($this->db, $config, $this->log);
+				$orders->install();
+			}
+			$this->registerOrderEvents();
 			$this->model_setting_setting->editSetting('convead', $this->request->post);
-			$this->response->redirect($this->url->link('extension/module/convead', 'token=' . $this->session->data['token'], 'SSL'));
+			if (!empty($this->request->post['convead_status'])) $orders->syncCatalog(true);
+            $this->response->redirect($this->url->link('extension/module/convead', 'token=' . $this->session->data['token'], 'SSL'));
 		}
 		
-		$data['heading_title'] = $this->language->get('heading_title');
+		$data['heading_title'] = $this->language->get('heading_title') . ' 2.3';
+		require_once DIR_SYSTEM . 'library/convead_orders.php';
+        $orders = new ConveadOrders($this->db,$this->config);
+        $data['diag'] = $orders->diagnostics();
+        $data['diag_title'] = $this->language->get('diag_title');
+        $data['diag_hint'] = $this->language->get('diag_hint');
+        $data['diag_errors'] = $this->language->get('diag_errors');
+        $data['entry_statuses'] = $this->language->get('entry_statuses');
+		$data['help_statuses'] = $this->language->get('help_statuses');
+		$data['statuses'] = isset($this->request->post['convead_purchase_statuses']) ? $this->request->post['convead_purchase_statuses'] : $this->config->get('convead_purchase_statuses');
 		$data['text_edit'] = $this->language->get('text_edit');
 		$data['text_enabled'] = $this->language->get('text_enabled');
 		$data['text_disabled'] = $this->language->get('text_disabled');		
@@ -202,8 +239,18 @@ class ControllerExtensionModuleConvead extends Controller {
 	}
 	
 	protected function validate() {
+        $key = isset($this->request->post['convead_app_key']) ? $this->request->post['convead_app_key'] : '';
+        $key = is_string($key) ? trim($key) : '';
+        $this->request->post['convead_app_key'] = $key;
+        if (($key !== '' || !empty($this->request->post['convead_status'])) && !preg_match('/^[a-f0-9]{32}$/iD',$key)) {
+            $this->error['warning'] = $this->language->get('error_app_key_format');
+        }
 		if (!$this->user->hasPermission('modify', 'extension/module/convead')) {
 			$this->error['warning'] = $this->language->get('error_permission');
+		}
+		$ids = isset($this->request->post['convead_purchase_statuses']) ? $this->request->post['convead_purchase_statuses'] : '';
+		if (!is_string($ids) || (trim($ids) !== '' && !preg_match('/^[1-9][0-9]*( *, *[1-9][0-9]*)*$/D', trim($ids)))) {
+			$this->error['warning'] = $this->language->get('help_statuses');
 		}
 		return !$this->error;
 	}
